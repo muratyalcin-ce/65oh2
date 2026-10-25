@@ -1,0 +1,12 @@
+[package]
+name = "mos6502-machine"
+description = "A 64 KiB system bus with console, keyboard and pixel display peripherals"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mos6502.workspace = true
+
+[dev-dependencies]
+mos6502-asm.workspace = true

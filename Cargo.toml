@@ -4,6 +4,7 @@ members = [
     "crates/mos6502",
     "crates/mos6502-asm",
     "crates/machine",
+    "crates/studio",
 ]
 
 [workspace.package]

@@ -1,0 +1,19 @@
+[package]
+name = "studio"
+description = "6502 Studio - an emulator, assembler and workbench in one window"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "6502-studio"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "0.2.2"
+# gpui 0.2.2 pulls in xattr 0.2.3, which references libc::ENOATTR.
+# libc removed that Linux alias after 0.2.180, so keep it pinned for now.
+libc = "=0.2.180"
+mos6502.workspace = true
+mos6502-asm.workspace = true
+mos6502-machine.workspace = true

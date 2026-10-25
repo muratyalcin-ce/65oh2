@@ -1,0 +1,9 @@
+[package]
+name = "mos6502-asm"
+description = "Two-pass 6502 assembler used by the 6502 Studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mos6502.workspace = true

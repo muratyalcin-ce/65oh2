@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/mos6502",
+    "crates/mos6502-asm",
 ]
 
 [workspace.package]
@@ -12,6 +13,7 @@ repository = "https://github.com/example/65oh2"
 
 [workspace.dependencies]
 mos6502 = { path = "crates/mos6502" }
+mos6502-asm = { path = "crates/mos6502-asm" }
 
 [profile.dev]
 opt-level = 1

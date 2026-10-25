@@ -1,0 +1,10 @@
+[package]
+name = "mos6502"
+description = "A cycle-aware MOS 6502 CPU core with a memory-mapped bus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[dev-dependencies]

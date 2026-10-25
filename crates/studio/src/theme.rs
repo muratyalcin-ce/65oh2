@@ -33,5 +33,16 @@ pub const ERROR_BG: u32 = 0x200000;
 pub const SELECTION: u32 = 0x00505a;
 pub const DEBUG_LINE: u32 = 0x002000;
 
+pub const SYNTAX_COMMENT: u32 = 0x6f8f7a;
+pub const SYNTAX_MNEMONIC: u32 = 0x74ccff;
+pub const SYNTAX_DIRECTIVE: u32 = 0xffd75e;
+pub const SYNTAX_NUMBER: u32 = 0xff8ad8;
+pub const SYNTAX_LABEL: u32 = 0x63f28f;
+pub const SYNTAX_SYMBOL: u32 = 0xd6dee9;
+pub const SYNTAX_REGISTER: u32 = 0xffb86c;
+pub const SYNTAX_STRING: u32 = 0x9dffb0;
+pub const SYNTAX_PUNCT: u32 = 0xf4f7fa;
+pub const SYNTAX_ERROR: u32 = 0xf00000;
+
 pub const UI_FONT_SIZE: f32 = 15.0;
 pub const CODE_FONT_SIZE: f32 = 20.0;

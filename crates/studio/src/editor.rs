@@ -796,19 +796,32 @@ impl Element for EditorElement {
                 ));
             }
 
-            let color = if debug { theme::GREEN } else { theme::TEXT };
-            let run = TextRun {
-                len: line_text.len(),
-                font: font.clone(),
-                color: rgb(color).into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
+            let spans = crate::syntax::highlight_line(line_text);
+            let mut runs = Vec::with_capacity(spans.len().max(1));
+            for span in &spans {
+                runs.push(TextRun {
+                    len: span.range.len(),
+                    font: font.clone(),
+                    color: rgb(span.color).into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            if runs.is_empty() {
+                runs.push(TextRun {
+                    len: 0,
+                    font: font.clone(),
+                    color: rgb(theme::TEXT).into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
             let shaped = window.text_system().shape_line(
                 SharedString::from(line_text.to_string()),
                 font_size,
-                &[run],
+                &runs,
                 None,
             );
 
@@ -926,11 +939,11 @@ impl Element for EditorElement {
             rgb(theme::BORDER),
         ));
 
-        if let Some(debug) = prepaint.debug_line.take() {
-            window.paint_quad(debug);
-        }
         if let Some(current) = prepaint.current_line.take() {
             window.paint_quad(current);
+        }
+        if let Some(debug) = prepaint.debug_line.take() {
+            window.paint_quad(debug);
         }
         for quad in prepaint.selection.drain(..) {
             window.paint_quad(quad);

@@ -1,6 +1,7 @@
 mod app;
 mod display;
 mod editor;
+mod syntax;
 mod theme;
 mod widgets;
 

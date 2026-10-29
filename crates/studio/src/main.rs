@@ -1,6 +1,7 @@
 mod app;
 mod display;
 mod editor;
+mod layout;
 mod syntax;
 mod theme;
 mod widgets;
@@ -28,6 +29,7 @@ fn main() {
             .open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(1000.0), px(760.0))),
                     titlebar: Some(TitlebarOptions {
                         title: Some("6502 Studio".into()),
                         ..Default::default()

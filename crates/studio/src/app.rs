@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use gpui::{
-    ClickEvent, Context, KeyBinding, ScrollWheelEvent, Task, Window, actions, div, prelude::*, px,
-    rgb,
+    ClickEvent, Context, CursorStyle, DragMoveEvent, KeyBinding, MouseButton, MouseDownEvent,
+    ScrollWheelEvent, Task, Window, actions, div, prelude::*, px, rgb,
 };
 use mos6502::{
     BREAK, CARRY, Cpu, DECIMAL, INTERRUPT_DISABLE, NEGATIVE, OVERFLOW, UNUSED, ZERO, disassemble,
@@ -14,6 +14,7 @@ use mos6502_machine::System;
 
 use crate::display::DisplayElement;
 use crate::editor::CodeEditor;
+use crate::layout::{self, PanelSizes, Splitter};
 use crate::theme;
 use crate::widgets;
 
@@ -33,6 +34,25 @@ const CONSOLE_LINES: usize = 3;
 const STACK_ROWS: usize = 10;
 const LISTING_ROWS: usize = 12;
 
+#[derive(Clone, Copy)]
+struct SplitterDrag;
+
+struct SplitterPreview;
+
+impl Render for SplitterPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().size(px(1.0))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DragState {
+    splitter: Splitter,
+    start_x: f32,
+    start_y: f32,
+    start_sizes: PanelSizes,
+}
+
 struct ListingRow {
     address: u16,
     bytes: Vec<u8>,
@@ -47,6 +67,7 @@ pub struct Studio {
     listing: Vec<ListingRow>,
     listing_scroll: usize,
     listing_follow: bool,
+    listing_rows: usize,
     running: bool,
     halted: bool,
     dirty: bool,
@@ -55,8 +76,12 @@ pub struct Studio {
     problems: Vec<AsmError>,
     mem_start: u16,
     follow_pc: bool,
+    memory_rows: usize,
     stack_offset: u16,
     stack_follow: bool,
+    stack_rows: usize,
+    panels: PanelSizes,
+    drag_resize: Option<DragState>,
     last_revision: u64,
     entry: u16,
 }
@@ -72,6 +97,7 @@ impl Studio {
             listing: Vec::new(),
             listing_scroll: 0,
             listing_follow: true,
+            listing_rows: LISTING_ROWS,
             running: false,
             halted: false,
             dirty: true,
@@ -80,8 +106,12 @@ impl Studio {
             problems: Vec::new(),
             mem_start: 0x0600,
             follow_pc: true,
+            memory_rows: MEMORY_ROWS,
             stack_offset: 0,
             stack_follow: true,
+            stack_rows: STACK_ROWS,
+            panels: PanelSizes::default(),
+            drag_resize: None,
             last_revision: 0,
             entry: 0x0600,
         };
@@ -114,6 +144,112 @@ impl Studio {
         use gpui::Focusable as _;
         let handle = self.editor.read(cx).focus_handle(cx);
         window.focus(&handle);
+    }
+
+    // ------------------------------------------------------------------
+    // Panel resizing
+    // ------------------------------------------------------------------
+
+    fn begin_resize(&mut self, splitter: Splitter, x: f32, y: f32, window: &Window) {
+        let viewport = window.viewport_size();
+        let metrics = layout::resolve(
+            self.panels,
+            viewport.width / px(1.0),
+            viewport.height / px(1.0),
+        );
+        self.drag_resize = Some(DragState {
+            splitter,
+            start_x: x,
+            start_y: y,
+            start_sizes: PanelSizes::from_metrics(metrics),
+        });
+    }
+
+    fn on_split_drag(
+        &mut self,
+        event: &DragMoveEvent<SplitterDrag>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.drag_resize else {
+            return;
+        };
+        let viewport = window.viewport_size();
+        let dx = event.event.position.x / px(1.0) - drag.start_x;
+        let dy = event.event.position.y / px(1.0) - drag.start_y;
+        self.panels = layout::resize(
+            drag.start_sizes,
+            drag.splitter,
+            dx,
+            dy,
+            viewport.width / px(1.0),
+            viewport.height / px(1.0),
+        );
+        cx.notify();
+    }
+
+    fn reset_split(&mut self, splitter: Splitter, cx: &mut Context<Self>) {
+        self.panels.reset(splitter);
+        cx.notify();
+    }
+
+    fn splitter_handle(
+        &self,
+        id: &'static str,
+        splitter: Splitter,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + 'static {
+        let column_edge = splitter.resizes_columns();
+        let cursor = if column_edge {
+            CursorStyle::ResizeColumn
+        } else {
+            CursorStyle::ResizeRow
+        };
+        let active = cx.has_active_drag()
+            && self
+                .drag_resize
+                .is_some_and(|drag| drag.splitter == splitter);
+
+        let band = div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .bg(rgb(if active { theme::ACCENT_DIM } else { theme::BG }))
+            .cursor(cursor)
+            .hover(|style| style.bg(rgb(theme::ACCENT_DIM)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |studio, event: &MouseDownEvent, window, cx| {
+                    studio.begin_resize(
+                        splitter,
+                        event.position.x / px(1.0),
+                        event.position.y / px(1.0),
+                        window,
+                    );
+                    cx.notify();
+                }),
+            )
+            .on_drag(SplitterDrag, |_, _, _, cx| cx.new(|_| SplitterPreview))
+            .on_click(cx.listener(move |studio, event: &ClickEvent, _window, cx| {
+                if event.click_count() >= 2 {
+                    studio.reset_split(splitter, cx);
+                }
+            }));
+
+        let line = div()
+            .flex_none()
+            .bg(rgb(if active { theme::ACCENT } else { theme::BORDER }));
+        if column_edge {
+            band.w(px(layout::SPLITTER_SIZE))
+                .h_full()
+                .child(line.w(px(1.0)).h_full())
+        } else {
+            band.h(px(layout::SPLITTER_SIZE))
+                .w_full()
+                .child(line.h(px(1.0)).w_full())
+        }
     }
 
     // ------------------------------------------------------------------
@@ -315,10 +451,9 @@ impl Studio {
         if !self.stack_follow {
             return;
         }
-        let max = 0x100 - STACK_ROWS as u16;
-        self.stack_offset = (self.cpu.sp as u16)
-            .saturating_sub((STACK_ROWS as u16) / 2)
-            .min(max);
+        let rows = self.stack_rows.max(1) as u16;
+        let max = 0x100u16.saturating_sub(rows);
+        self.stack_offset = (self.cpu.sp as u16).saturating_sub(rows / 2).min(max);
     }
 
     fn follow_listing(&mut self) {
@@ -333,11 +468,12 @@ impl Studio {
         }) else {
             return;
         };
-        let max = self.listing.len().saturating_sub(LISTING_ROWS);
+        let rows = self.listing_rows.max(1);
+        let max = self.listing.len().saturating_sub(rows);
         if index < self.listing_scroll {
             self.listing_scroll = index.min(max);
-        } else if index >= self.listing_scroll + LISTING_ROWS {
-            self.listing_scroll = (index + 1 - LISTING_ROWS).min(max);
+        } else if index >= self.listing_scroll + rows {
+            self.listing_scroll = (index + 1 - rows).min(max);
         }
     }
 
@@ -355,7 +491,8 @@ impl Studio {
             let end = start + row.bytes.len().max(1) as u32;
             pc >= start && pc < end
         }) {
-            let max = self.listing.len().saturating_sub(LISTING_ROWS);
+            let rows = self.listing_rows.max(1);
+            let max = self.listing.len().saturating_sub(rows);
             self.listing_scroll = index.saturating_sub(3).min(max);
         }
         cx.notify();
@@ -373,8 +510,8 @@ impl Studio {
             return;
         }
         self.stack_follow = false;
-        let max = (0x100 - STACK_ROWS as u16) as isize;
-        self.stack_offset = (self.stack_offset as isize - rows).clamp(0, max) as u16;
+        let max = 0x100usize.saturating_sub(self.stack_rows.max(1));
+        self.stack_offset = (self.stack_offset as isize - rows).clamp(0, max as isize) as u16;
         cx.notify();
     }
 
@@ -390,7 +527,7 @@ impl Studio {
             return;
         }
         self.listing_follow = false;
-        let max = self.listing.len().saturating_sub(LISTING_ROWS) as isize;
+        let max = self.listing.len().saturating_sub(self.listing_rows.max(1)) as isize;
         self.listing_scroll = (self.listing_scroll as isize - rows).clamp(0, max) as usize;
         cx.notify();
     }
@@ -483,7 +620,7 @@ impl Studio {
             .flex_row()
             .items_center()
             .gap_2()
-            .h(px(42.0))
+            .h(px(layout::TOOLBAR_HEIGHT))
             .child(widgets::button(
                 "assemble",
                 "ASSEMBLE  CTRL+B",
@@ -574,8 +711,9 @@ impl Studio {
             .child(div().flex_1().min_h(px(0.0)).child(self.editor.clone()))
     }
 
-    fn listing_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + 'static {
-        let max_scroll = self.listing.len().saturating_sub(LISTING_ROWS);
+    fn listing_panel(&self, height: f32, cx: &mut Context<Self>) -> impl IntoElement + 'static {
+        let rows = self.listing_rows.max(1);
+        let max_scroll = self.listing.len().saturating_sub(rows);
         let scroll = self.listing_scroll.min(max_scroll);
         let count = self.listing.len();
         let stale = self.dirty && count > 0;
@@ -586,7 +724,7 @@ impl Studio {
         };
 
         widgets::panel()
-            .h(px(260.0))
+            .h(px(height))
             .flex_none()
             .child(
                 widgets::panel_header("MACHINE CODE").child(
@@ -645,57 +783,51 @@ impl Studio {
                                 .child("Assemble to see machine code."),
                         )
                     })
-                    .children(
-                        self.listing
-                            .iter()
-                            .skip(scroll)
-                            .take(LISTING_ROWS)
-                            .map(|row| {
-                                let is_pc = {
-                                    let pc = self.cpu.pc as u32;
-                                    let start = row.address as u32;
-                                    pc >= start && pc < start + row.bytes.len().max(1) as u32
-                                };
+                    .children(self.listing.iter().skip(scroll).take(rows).map(|row| {
+                        let is_pc = {
+                            let pc = self.cpu.pc as u32;
+                            let start = row.address as u32;
+                            pc >= start && pc < start + row.bytes.len().max(1) as u32
+                        };
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .h(px(17.0))
+                            .line_height(px(17.0))
+                            .when(is_pc, |line| line.bg(rgb(theme::ACCENT_DIM)))
+                            .child(
                                 div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .h(px(17.0))
-                                    .line_height(px(17.0))
-                                    .when(is_pc, |line| line.bg(rgb(theme::ACCENT_DIM)))
-                                    .child(
-                                        div()
-                                            .w(px(52.0))
-                                            .text_size(px(theme::UI_FONT_SIZE))
-                                            .font_family(theme::MONO_FONT)
-                                            .text_color(rgb(if is_pc {
-                                                theme::ACCENT
-                                            } else {
-                                                theme::MUTED
-                                            }))
-                                            .child(format!("{:04X}", row.address)),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(132.0))
-                                            .text_size(px(theme::UI_FONT_SIZE))
-                                            .font_family(theme::MONO_FONT)
-                                            .text_color(rgb(theme::TEXT))
-                                            .child(format_listing_bytes(&row.bytes)),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_size(px(theme::UI_FONT_SIZE))
-                                            .font_family(theme::MONO_FONT)
-                                            .text_color(rgb(theme::TEXT))
-                                            .child(row.text.clone()),
-                                    )
-                            }),
-                    ),
+                                    .w(px(52.0))
+                                    .text_size(px(theme::UI_FONT_SIZE))
+                                    .font_family(theme::MONO_FONT)
+                                    .text_color(rgb(if is_pc {
+                                        theme::ACCENT
+                                    } else {
+                                        theme::MUTED
+                                    }))
+                                    .child(format!("{:04X}", row.address)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(132.0))
+                                    .text_size(px(theme::UI_FONT_SIZE))
+                                    .font_family(theme::MONO_FONT)
+                                    .text_color(rgb(theme::TEXT))
+                                    .child(format_listing_bytes(&row.bytes)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(theme::UI_FONT_SIZE))
+                                    .font_family(theme::MONO_FONT)
+                                    .text_color(rgb(theme::TEXT))
+                                    .child(row.text.clone()),
+                            )
+                    })),
             )
     }
 
@@ -776,12 +908,15 @@ impl Studio {
             )
     }
 
-    fn stack_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + 'static {
+    fn stack_panel(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement + 'static {
         let sp_address = 0x0100 + self.cpu.sp as u16;
-        let start = 0x0100 + self.stack_offset;
+        let rows = self.stack_rows.max(1);
+        let max_offset = 0x100usize.saturating_sub(rows);
+        let offset = (self.stack_offset as usize).min(max_offset) as u16;
+        let start = 0x0100 + offset;
 
         widgets::panel()
-            .w(px(270.0))
+            .w(px(width))
             .child(
                 widgets::panel_header("STACK").child(
                     div()
@@ -814,7 +949,7 @@ impl Studio {
                     .px_2()
                     .py_1()
                     .on_scroll_wheel(cx.listener(Self::on_scroll_stack))
-                    .children((0..STACK_ROWS).map(|row| {
+                    .children((0..rows).map(|row| {
                         let address = start + row as u16;
                         let value = self.system.peek(address);
                         let is_sp = address == sp_address;
@@ -863,9 +998,9 @@ impl Studio {
             )
     }
 
-    fn display_panel(&self) -> impl IntoElement {
+    fn display_panel(&self, height: f32) -> impl IntoElement {
         widgets::panel()
-            .h(px(182.0))
+            .h(px(height))
             .child(
                 widgets::panel_header("DISPLAY").child(
                     div()
@@ -964,13 +1099,14 @@ impl Studio {
             )
     }
 
-    fn memory_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + 'static {
+    fn memory_panel(&self, height: f32, cx: &mut Context<Self>) -> impl IntoElement + 'static {
+        let rows = self.memory_rows.max(1);
         let end = self
             .mem_start
-            .wrapping_add((MEMORY_ROWS * 16) as u16)
+            .wrapping_add((rows * 16) as u16)
             .wrapping_sub(1);
         widgets::panel()
-            .h(px(270.0))
+            .h(px(height))
             .child(
                 widgets::panel_header("MEMORY").child(
                     div()
@@ -1027,7 +1163,7 @@ impl Studio {
                     .flex()
                     .flex_col()
                     .on_scroll_wheel(cx.listener(Self::on_scroll_memory))
-                    .children((0..MEMORY_ROWS).map(|row| {
+                    .children((0..rows).map(|row| {
                         let row_address = self.mem_start.wrapping_add((row * 16) as u16);
                         let pc = self.cpu.pc;
                         let pc_row = pc >= row_address && pc < row_address.wrapping_add(16);
@@ -1126,7 +1262,7 @@ impl Studio {
             .flex_row()
             .items_center()
             .justify_between()
-            .h(px(29.0))
+            .h(px(layout::STATUS_HEIGHT))
             .px_2()
             .border_1()
             .border_color(rgb(theme::BORDER))
@@ -1166,13 +1302,25 @@ impl Studio {
 }
 
 impl Render for Studio {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let metrics = layout::resolve(
+            self.panels,
+            viewport.width / px(1.0),
+            viewport.height / px(1.0),
+        );
+
+        self.stack_rows = (((metrics.top_height - 29.0 - 8.0) / 17.0).floor() as usize).max(1);
+        self.listing_rows =
+            (((metrics.listing_height - 29.0 - 17.0 - 8.0) / 17.0).floor() as usize).max(1);
+        self.memory_rows = (((metrics.memory_height - 29.0 - 16.0) / 17.0).floor() as usize).max(1);
+
         let root = div()
             .flex()
             .flex_col()
             .size_full()
             .gap_2()
-            .p(px(10.0))
+            .p(px(layout::ROOT_PADDING))
             .bg(rgb(theme::BG))
             .text_color(rgb(theme::TEXT))
             .text_size(px(theme::UI_FONT_SIZE))
@@ -1183,6 +1331,7 @@ impl Render for Studio {
             .on_action(cx.listener(Self::on_run_pause))
             .on_action(cx.listener(Self::on_step))
             .on_action(cx.listener(Self::on_reset))
+            .on_drag_move::<SplitterDrag>(cx.listener(Self::on_split_drag))
             .child(self.toolbar(cx));
 
         let mut left = div()
@@ -1190,10 +1339,9 @@ impl Render for Studio {
             .flex_col()
             .flex_1()
             .min_w(px(0.0))
-            .min_h(px(0.0))
-            .gap_2();
+            .min_h(px(0.0));
         if !self.problems.is_empty() {
-            left = left.child(self.problems_strip());
+            left = left.child(div().pb_2().child(self.problems_strip()));
         }
         left = left
             .child(
@@ -1204,7 +1352,8 @@ impl Render for Studio {
                     .min_h(px(0.0))
                     .child(self.editor_panel(cx)),
             )
-            .child(self.listing_panel(cx));
+            .child(self.splitter_handle("split-listing", Splitter::Listing, cx))
+            .child(self.listing_panel(metrics.listing_height, cx));
 
         root.child(
             div()
@@ -1212,28 +1361,34 @@ impl Render for Studio {
                 .flex_row()
                 .flex_1()
                 .min_h(px(0.0))
-                .gap_2()
                 .child(left)
+                .child(self.splitter_handle("split-sidebar", Splitter::Sidebar, cx))
                 .child(
                     div()
-                        .w(px(540.0))
+                        .w(px(metrics.sidebar_width))
                         .flex_none()
                         .flex()
                         .flex_col()
                         .min_h(px(0.0))
-                        .gap_2()
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
-                                .gap_2()
-                                .h(px(212.0))
+                                .h(px(metrics.top_height))
                                 .flex_none()
                                 .child(self.registers_panel())
-                                .child(self.stack_panel(cx)),
+                                .child(self.splitter_handle(
+                                    "split-cpu-stack",
+                                    Splitter::CpuStack,
+                                    cx,
+                                ))
+                                .child(self.stack_panel(metrics.stack_width, cx)),
                         )
-                        .child(self.display_panel())
-                        .child(self.memory_panel(cx))
+                        .child(self.splitter_handle("split-top", Splitter::TopRow, cx))
+                        .child(self.display_panel(metrics.display_height))
+                        .child(self.splitter_handle("split-display", Splitter::Display, cx))
+                        .child(self.memory_panel(metrics.memory_height, cx))
+                        .child(self.splitter_handle("split-memory", Splitter::Memory, cx))
                         .child(self.console_panel(cx)),
                 ),
         )

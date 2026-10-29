@@ -4,6 +4,7 @@
 //! input, while the editor lays out each line itself. Syntax highlighting can
 //! be added later by splitting each line into multiple [`TextRun`]s.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use gpui::{
@@ -39,6 +40,7 @@ actions!(
         Copy,
         Newline,
         Tab,
+        ToggleBreakpoint,
     ]
 );
 
@@ -61,6 +63,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("end", End, context),
         KeyBinding::new("enter", Newline, context),
         KeyBinding::new("tab", Tab, context),
+        KeyBinding::new("f9", ToggleBreakpoint, context),
         KeyBinding::new("shift-left", SelectLeft, context),
         KeyBinding::new("shift-right", SelectRight, context),
         KeyBinding::new("shift-up", SelectUp, context),
@@ -86,6 +89,10 @@ pub struct CodeEditor {
     anchor: Option<usize>,
     /// 1-based line to mark as the instruction pointer target.
     pub debug_line: Option<usize>,
+    /// Breakpoint line numbers, 1-based.
+    breakpoints: BTreeSet<usize>,
+    /// Incremented whenever breakpoints change.
+    pub breakpoints_revision: u64,
     /// Incremented whenever the text changes; lets the parent detect edits.
     pub revision: u64,
     scroll_line: usize,
@@ -108,6 +115,8 @@ impl CodeEditor {
             cursor: 0,
             anchor: None,
             debug_line: None,
+            breakpoints: BTreeSet::new(),
+            breakpoints_revision: 0,
             revision: 0,
             scroll_line: 0,
             is_selecting: false,
@@ -122,6 +131,21 @@ impl CodeEditor {
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    pub fn breakpoints(&self) -> &BTreeSet<usize> {
+        &self.breakpoints
+    }
+
+    fn toggle_breakpoint(&mut self, line: usize, cx: &mut Context<Self>) {
+        if line == 0 {
+            return;
+        }
+        if !self.breakpoints.remove(&line) {
+            self.breakpoints.insert(line);
+        }
+        self.breakpoints_revision = self.breakpoints_revision.wrapping_add(1);
+        cx.notify();
     }
 
     pub fn set_debug_line(&mut self, line: Option<usize>, cx: &mut Context<Self>) {
@@ -379,6 +403,16 @@ impl CodeEditor {
         self.insert_text("    ", cx);
     }
 
+    fn on_toggle_breakpoint(
+        &mut self,
+        _: &ToggleBreakpoint,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let line = self.line_index_at(self.cursor) + 1;
+        self.toggle_breakpoint(line, cx);
+    }
+
     fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         let text = if let Some(range) = self.selection_range() {
             self.text[range].to_string()
@@ -435,6 +469,18 @@ impl CodeEditor {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle);
+
+        let in_gutter = self.last_bounds.is_some_and(|bounds| {
+            event.position.x >= bounds.left() && event.position.x < bounds.left() + px(GUTTER_WIDTH)
+        });
+        if in_gutter {
+            if let Some(line) = self.line_for_y(event.position.y) {
+                self.toggle_breakpoint(line + 1, cx);
+            }
+            self.is_selecting = false;
+            return;
+        }
+
         self.is_selecting = true;
         let Some(offset) = self.offset_for_position(event.position) else {
             return;
@@ -469,6 +515,19 @@ impl CodeEditor {
         self.cursor = offset;
         self.ensure_cursor_visible();
         cx.notify();
+    }
+
+    fn line_for_y(&self, y: Pixels) -> Option<usize> {
+        let bounds = self.last_bounds?;
+        if y < bounds.top() || y > bounds.bottom() {
+            return None;
+        }
+        let row = ((y - bounds.top()) / self.last_line_height)
+            .floor()
+            .max(0.0) as usize;
+        let row = row.min(self.last_visible_lines.saturating_sub(1));
+        let line = self.last_scroll + row;
+        (line < self.line_starts().len()).then_some(line)
     }
 
     fn offset_for_position(&self, position: Point<Pixels>) -> Option<usize> {
@@ -674,6 +733,7 @@ impl Render for CodeEditor {
             .on_action(cx.listener(Self::on_paste))
             .on_action(cx.listener(Self::on_newline))
             .on_action(cx.listener(Self::on_tab))
+            .on_action(cx.listener(Self::on_toggle_breakpoint))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -706,6 +766,7 @@ struct PrepaintState {
     current_line: Option<PaintQuad>,
     debug_line: Option<PaintQuad>,
     selection: Vec<PaintQuad>,
+    breakpoints: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
 }
 
@@ -760,6 +821,7 @@ impl Element for EditorElement {
         let mut shapes = Vec::with_capacity(end.saturating_sub(scroll));
         let mut numbers = Vec::with_capacity(end.saturating_sub(scroll));
         let mut selection = Vec::new();
+        let mut breakpoints = Vec::new();
         let mut cursor = None;
         let mut current_line = None;
         let mut debug_line = None;
@@ -793,6 +855,15 @@ impl Element for EditorElement {
                         size(bounds.size.width, line_height),
                     ),
                     rgb(theme::DEBUG_LINE),
+                ));
+            }
+
+            if editor.breakpoints.contains(&(line + 1)) {
+                let marker = px(8.0);
+                let y = bounds.top() + line_height * row + (line_height - marker) * 0.5;
+                breakpoints.push(fill(
+                    Bounds::new(point(bounds.left() + px(6.0), y), size(marker, marker)),
+                    rgb(theme::RED),
                 ));
             }
 
@@ -899,6 +970,7 @@ impl Element for EditorElement {
             current_line,
             debug_line,
             selection,
+            breakpoints,
             cursor,
         }
     }
@@ -947,6 +1019,9 @@ impl Element for EditorElement {
         }
         for quad in prepaint.selection.drain(..) {
             window.paint_quad(quad);
+        }
+        for marker in prepaint.breakpoints.drain(..) {
+            window.paint_quad(marker);
         }
 
         for (row, number) in prepaint.numbers.iter().enumerate() {

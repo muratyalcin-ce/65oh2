@@ -1,5 +1,6 @@
 //! The 6502 Studio workbench: editor, debugger and peripherals in one window.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use gpui::{
@@ -82,7 +83,10 @@ pub struct Studio {
     stack_rows: usize,
     panels: PanelSizes,
     drag_resize: Option<DragState>,
+    breakpoint_addresses: BTreeSet<u16>,
+    resume_breakpoint_pc: Option<u16>,
     last_revision: u64,
+    last_breakpoints_revision: u64,
     entry: u16,
 }
 
@@ -112,14 +116,20 @@ impl Studio {
             stack_rows: STACK_ROWS,
             panels: PanelSizes::default(),
             drag_resize: None,
+            breakpoint_addresses: BTreeSet::new(),
+            resume_breakpoint_pc: None,
             last_revision: 0,
+            last_breakpoints_revision: 0,
             entry: 0x0600,
         };
 
         studio.assemble_now(cx);
 
         cx.observe(&editor, |studio, editor, cx| {
-            let revision = editor.read(cx).revision;
+            let (revision, breakpoints_revision) = {
+                let editor = editor.read(cx);
+                (editor.revision, editor.breakpoints_revision)
+            };
             if revision != studio.last_revision {
                 studio.last_revision = revision;
                 studio.dirty = true;
@@ -128,6 +138,17 @@ impl Studio {
                 studio
                     .editor
                     .update(cx, |editor, cx| editor.set_debug_line(None, cx));
+                cx.notify();
+            }
+            if breakpoints_revision != studio.last_breakpoints_revision {
+                studio.last_breakpoints_revision = breakpoints_revision;
+                studio.refresh_breakpoints(cx);
+                if studio
+                    .resume_breakpoint_pc
+                    .is_some_and(|pc| !studio.breakpoint_addresses.contains(&pc))
+                {
+                    studio.resume_breakpoint_pc = None;
+                }
                 cx.notify();
             }
         })
@@ -293,7 +314,9 @@ impl Studio {
                 self.run_task = None;
                 self.program = Some(program);
                 self.dirty = false;
+                self.resume_breakpoint_pc = None;
                 self.last_revision = self.editor.read(cx).revision;
+                self.refresh_breakpoints(cx);
                 self.sync_debug(cx);
                 cx.notify();
                 true
@@ -302,6 +325,7 @@ impl Studio {
                 self.running = false;
                 self.halted = false;
                 self.run_task = None;
+                self.resume_breakpoint_pc = None;
                 self.dirty = true;
                 self.status = format!(
                     "Assembly failed: {} error{}",
@@ -319,6 +343,7 @@ impl Studio {
         self.running = false;
         self.halted = false;
         self.run_task = None;
+        self.resume_breakpoint_pc = None;
         self.system.reset_devices();
         self.cpu = Cpu::new();
         self.cpu.reset(&mut self.system);
@@ -350,6 +375,7 @@ impl Studio {
             return;
         }
 
+        self.refresh_breakpoints(cx);
         self.running = true;
         self.halted = false;
         self.status = "Running at ~1 MHz - F5 to pause".to_string();
@@ -384,12 +410,14 @@ impl Studio {
     fn pause(&mut self, cx: &mut Context<Self>) {
         self.running = false;
         self.run_task = None;
+        self.resume_breakpoint_pc = None;
         self.status = format!("Paused - PC ${:04X}", self.cpu.pc);
         self.sync_debug(cx);
         cx.notify();
     }
 
     fn step_once(&mut self, cx: &mut Context<Self>) {
+        self.resume_breakpoint_pc = None;
         if self.running {
             self.pause(cx);
         }
@@ -420,7 +448,17 @@ impl Studio {
     fn advance(&mut self, cycle_budget: u64, cx: &mut Context<Self>) {
         let start = self.cpu.cycles;
         let mut steps = 0;
+        let mut skip_breakpoint = self.resume_breakpoint_pc.take() == Some(self.cpu.pc);
         while self.cpu.cycles.wrapping_sub(start) < cycle_budget && steps < 100_000 {
+            if !skip_breakpoint && self.breakpoint_addresses.contains(&self.cpu.pc) {
+                self.running = false;
+                self.resume_breakpoint_pc = Some(self.cpu.pc);
+                self.status = format!("Breakpoint hit - PC ${:04X}", self.cpu.pc);
+                self.sync_debug(cx);
+                self.follow_view();
+                return;
+            }
+            skip_breakpoint = false;
             if self.system.peek(self.cpu.pc) == 0x00 {
                 self.running = false;
                 self.halted = true;
@@ -445,6 +483,15 @@ impl Studio {
             .update(cx, |editor, cx| editor.set_debug_line(line, cx));
         self.follow_stack();
         self.follow_listing();
+    }
+
+    fn refresh_breakpoints(&mut self, cx: &gpui::App) {
+        let breakpoints = self.editor.read(cx).breakpoints().clone();
+        self.breakpoint_addresses = self
+            .program
+            .as_ref()
+            .map(|program| breakpoint_addresses(program, &breakpoints))
+            .unwrap_or_default();
     }
 
     fn follow_stack(&mut self) {
@@ -607,6 +654,8 @@ impl Studio {
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + 'static {
         let (state, state_color) = if self.running {
             ("RUNNING", theme::GREEN)
+        } else if self.resume_breakpoint_pc == Some(self.cpu.pc) {
+            ("BREAKPOINT", theme::RED)
         } else if self.halted {
             ("HALTED", theme::YELLOW)
         } else if self.program.is_none() {
@@ -681,6 +730,7 @@ impl Studio {
 
     fn editor_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + 'static {
         let line_count = self.editor.read(cx).text.lines().count().max(1);
+        let breakpoint_count = self.editor.read(cx).breakpoints().len();
         widgets::panel()
             .min_w(px(0.0))
             .child(
@@ -694,6 +744,17 @@ impl Studio {
                                 .text_size(px(theme::UI_FONT_SIZE))
                                 .text_color(rgb(theme::MUTED))
                                 .child(format!("{line_count} lines")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::UI_FONT_SIZE))
+                                .font_family(theme::MONO_FONT)
+                                .text_color(rgb(if breakpoint_count > 0 {
+                                    theme::RED
+                                } else {
+                                    theme::MUTED
+                                }))
+                                .child(format!("{breakpoint_count} BP")),
                         )
                         .child(
                             div()
@@ -1524,5 +1585,41 @@ fn format_listing_bytes(bytes: &[u8]) -> String {
         format!("{shown} ..")
     } else {
         shown
+    }
+}
+
+fn breakpoint_addresses(program: &Program, breakpoints: &BTreeSet<usize>) -> BTreeSet<u16> {
+    program
+        .source_map
+        .iter()
+        .filter(|mapping| mapping.len > 0 && breakpoints.contains(&mapping.line))
+        .map(|mapping| mapping.address)
+        .collect()
+}
+
+#[cfg(test)]
+mod breakpoint_tests {
+    use super::*;
+
+    #[test]
+    fn maps_breakpoint_lines_to_instruction_addresses() {
+        let program = assemble(".org $0600\nstart:\n  lda #1\n  sta $0200\n  brk\n")
+            .expect("sample should assemble");
+        let breakpoints = BTreeSet::from([3, 4, 5]);
+
+        assert_eq!(
+            breakpoint_addresses(&program, &breakpoints),
+            BTreeSet::from([0x0600, 0x0602, 0x0605])
+        );
+    }
+
+    #[test]
+    fn ignores_lines_without_machine_code() {
+        let program = assemble(".org $0600\n; comment\nstart:\n  nop\n").expect("assembly");
+        assert!(breakpoint_addresses(&program, &BTreeSet::from([1, 2, 3])).is_empty());
+        assert_eq!(
+            breakpoint_addresses(&program, &BTreeSet::from([4])),
+            BTreeSet::from([0x0600])
+        );
     }
 }

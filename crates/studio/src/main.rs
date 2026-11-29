@@ -1,9 +1,11 @@
 mod app;
 mod display;
 mod editor;
+mod export;
 mod layout;
 mod syntax;
 mod theme;
+mod trace;
 mod widgets;
 
 use std::borrow::Cow;

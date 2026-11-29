@@ -41,12 +41,13 @@ actions!(
         Newline,
         Tab,
         ToggleBreakpoint,
+        ToggleTrace,
     ]
 );
 
 pub const LINE_HEIGHT: f32 = 24.0;
 pub const FONT_SIZE: f32 = theme::CODE_FONT_SIZE;
-pub const GUTTER_WIDTH: f32 = 64.0;
+pub const GUTTER_WIDTH: f32 = 60.0;
 pub const TEXT_PADDING: f32 = 12.0;
 
 /// Key bindings for the editor. Register these once during app startup.
@@ -64,6 +65,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("enter", Newline, context),
         KeyBinding::new("tab", Tab, context),
         KeyBinding::new("f9", ToggleBreakpoint, context),
+        KeyBinding::new("shift-f9", ToggleTrace, context),
         KeyBinding::new("shift-left", SelectLeft, context),
         KeyBinding::new("shift-right", SelectRight, context),
         KeyBinding::new("shift-up", SelectUp, context),
@@ -91,8 +93,12 @@ pub struct CodeEditor {
     pub debug_line: Option<usize>,
     /// Breakpoint line numbers, 1-based.
     breakpoints: BTreeSet<usize>,
+    /// Selected trace lines, 1-based.
+    trace_lines: BTreeSet<usize>,
     /// Incremented whenever breakpoints change.
     pub breakpoints_revision: u64,
+    /// Incremented whenever trace selections change.
+    pub trace_revision: u64,
     /// Incremented whenever the text changes; lets the parent detect edits.
     pub revision: u64,
     scroll_line: usize,
@@ -116,7 +122,9 @@ impl CodeEditor {
             anchor: None,
             debug_line: None,
             breakpoints: BTreeSet::new(),
+            trace_lines: BTreeSet::new(),
             breakpoints_revision: 0,
+            trace_revision: 0,
             revision: 0,
             scroll_line: 0,
             is_selecting: false,
@@ -137,6 +145,10 @@ impl CodeEditor {
         &self.breakpoints
     }
 
+    pub fn trace_lines(&self) -> &BTreeSet<usize> {
+        &self.trace_lines
+    }
+
     fn toggle_breakpoint(&mut self, line: usize, cx: &mut Context<Self>) {
         if line == 0 {
             return;
@@ -145,6 +157,17 @@ impl CodeEditor {
             self.breakpoints.insert(line);
         }
         self.breakpoints_revision = self.breakpoints_revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn toggle_trace(&mut self, line: usize, cx: &mut Context<Self>) {
+        if line == 0 {
+            return;
+        }
+        if !self.trace_lines.remove(&line) {
+            self.trace_lines.insert(line);
+        }
+        self.trace_revision = self.trace_revision.wrapping_add(1);
         cx.notify();
     }
 
@@ -413,6 +436,11 @@ impl CodeEditor {
         self.toggle_breakpoint(line, cx);
     }
 
+    fn on_toggle_trace(&mut self, _: &ToggleTrace, _: &mut Window, cx: &mut Context<Self>) {
+        let line = self.line_index_at(self.cursor) + 1;
+        self.toggle_trace(line, cx);
+    }
+
     fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         let text = if let Some(range) = self.selection_range() {
             self.text[range].to_string()
@@ -500,6 +528,18 @@ impl CodeEditor {
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.is_selecting = false;
+    }
+
+    fn on_mouse_down_right(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle);
+        if let Some(line) = self.line_for_y(event.position.y) {
+            self.toggle_trace(line + 1, cx);
+        }
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -734,7 +774,9 @@ impl Render for CodeEditor {
             .on_action(cx.listener(Self::on_newline))
             .on_action(cx.listener(Self::on_tab))
             .on_action(cx.listener(Self::on_toggle_breakpoint))
+            .on_action(cx.listener(Self::on_toggle_trace))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down_right))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -767,6 +809,7 @@ struct PrepaintState {
     debug_line: Option<PaintQuad>,
     selection: Vec<PaintQuad>,
     breakpoints: Vec<PaintQuad>,
+    traces: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
 }
 
@@ -822,6 +865,7 @@ impl Element for EditorElement {
         let mut numbers = Vec::with_capacity(end.saturating_sub(scroll));
         let mut selection = Vec::new();
         let mut breakpoints = Vec::new();
+        let mut traces = Vec::new();
         let mut cursor = None;
         let mut current_line = None;
         let mut debug_line = None;
@@ -862,9 +906,29 @@ impl Element for EditorElement {
                 let marker = px(8.0);
                 let y = bounds.top() + line_height * row + (line_height - marker) * 0.5;
                 breakpoints.push(fill(
-                    Bounds::new(point(bounds.left() + px(6.0), y), size(marker, marker)),
+                    Bounds::new(point(bounds.left() + px(3.0), y), size(marker, marker)),
                     rgb(theme::RED),
                 ));
+            }
+            if editor.trace_lines.contains(&(line + 1)) {
+                let width = px(9.0);
+                let height = px(10.0);
+                let x = bounds.left() + px(12.0);
+                let y = bounds.top() + line_height * row + (line_height - height) * 0.5;
+                traces.push(fill(
+                    Bounds::new(point(x, y), size(width, height)),
+                    rgb(theme::YELLOW),
+                ));
+                traces.push(fill(
+                    Bounds::new(point(x, y), size(px(2.0), height)),
+                    rgb(theme::EDITOR_BG),
+                ));
+                for offset in [3.0, 6.0] {
+                    traces.push(fill(
+                        Bounds::new(point(x + px(3.0), y + px(offset)), size(px(5.0), px(1.0))),
+                        rgb(theme::EDITOR_BG),
+                    ));
+                }
             }
 
             let spans = crate::syntax::highlight_line(line_text);
@@ -896,7 +960,7 @@ impl Element for EditorElement {
                 None,
             );
 
-            let number_text = format!("{:>4}", line + 1);
+            let number_text = format!("{}", line + 1);
             let number_color = if active || debug {
                 theme::ACCENT
             } else {
@@ -971,6 +1035,7 @@ impl Element for EditorElement {
             debug_line,
             selection,
             breakpoints,
+            traces,
             cursor,
         }
     }
@@ -1023,10 +1088,13 @@ impl Element for EditorElement {
         for marker in prepaint.breakpoints.drain(..) {
             window.paint_quad(marker);
         }
+        for marker in prepaint.traces.drain(..) {
+            window.paint_quad(marker);
+        }
 
         for (row, number) in prepaint.numbers.iter().enumerate() {
             let y = bounds.top() + line_height * row;
-            let x = bounds.left() + px(GUTTER_WIDTH) - px(10.0) - number.width;
+            let x = bounds.left() + px(GUTTER_WIDTH) - px(6.0) - number.width;
             let _ = number.paint(point(x, y), line_height, window, cx);
         }
 

@@ -5090,6 +5090,7 @@ dependencies = [
  "mos6502",
  "mos6502-asm",
  "mos6502-machine",
+ "serde_json",
 ]
 
 [[package]]

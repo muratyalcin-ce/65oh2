@@ -1,11 +1,13 @@
 //! The 6502 Studio workbench: editor, debugger and peripherals in one window.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
-    ClickEvent, Context, CursorStyle, DragMoveEvent, KeyBinding, MouseButton, MouseDownEvent,
-    ScrollWheelEvent, Task, Window, actions, div, prelude::*, px, rgb,
+    ClickEvent, Context, CursorStyle, DragMoveEvent, FocusHandle, Focusable, KeyBinding,
+    KeyDownEvent, MouseButton, MouseDownEvent, ScrollWheelEvent, Task, Window, actions, div,
+    prelude::*, px, rgb, rgba,
 };
 use mos6502::{
     BREAK, CARRY, Cpu, DECIMAL, INTERRUPT_DISABLE, NEGATIVE, OVERFLOW, UNUSED, ZERO, disassemble,
@@ -15,8 +17,10 @@ use mos6502_machine::System;
 
 use crate::display::DisplayElement;
 use crate::editor::CodeEditor;
+use crate::export::{self, ExportFormat};
 use crate::layout::{self, PanelSizes, Splitter};
 use crate::theme;
+use crate::trace::{self, TraceField, TraceSettings, TraceTiming};
 use crate::widgets;
 
 actions!(studio, [Assemble, RunPause, Step, Reset]);
@@ -87,12 +91,20 @@ pub struct Studio {
     resume_breakpoint_pc: Option<u16>,
     last_revision: u64,
     last_breakpoints_revision: u64,
+    last_trace_revision: u64,
+    trace_settings: TraceSettings,
+    last_trace_path: Option<PathBuf>,
+    trace_settings_open: bool,
+    trace_separator_focus: FocusHandle,
+    trace_dialog_focus: FocusHandle,
     entry: u16,
 }
 
 impl Studio {
     pub fn new(cx: &mut Context<Self>, autorun: bool) -> Self {
         let editor = cx.new(|cx| CodeEditor::new(SAMPLE_PROGRAM, cx));
+        let trace_separator_focus = cx.focus_handle();
+        let trace_dialog_focus = cx.focus_handle();
         let mut studio = Self {
             editor: editor.clone(),
             system: System::new(),
@@ -120,15 +132,25 @@ impl Studio {
             resume_breakpoint_pc: None,
             last_revision: 0,
             last_breakpoints_revision: 0,
+            last_trace_revision: 0,
+            trace_settings: TraceSettings::default(),
+            last_trace_path: None,
+            trace_settings_open: false,
+            trace_separator_focus,
+            trace_dialog_focus,
             entry: 0x0600,
         };
 
         studio.assemble_now(cx);
 
         cx.observe(&editor, |studio, editor, cx| {
-            let (revision, breakpoints_revision) = {
+            let (revision, breakpoints_revision, trace_revision) = {
                 let editor = editor.read(cx);
-                (editor.revision, editor.breakpoints_revision)
+                (
+                    editor.revision,
+                    editor.breakpoints_revision,
+                    editor.trace_revision,
+                )
             };
             if revision != studio.last_revision {
                 studio.last_revision = revision;
@@ -151,6 +173,10 @@ impl Studio {
                 }
                 cx.notify();
             }
+            if trace_revision != studio.last_trace_revision {
+                studio.last_trace_revision = trace_revision;
+                cx.notify();
+            }
         })
         .detach();
 
@@ -165,6 +191,177 @@ impl Studio {
         use gpui::Focusable as _;
         let handle = self.editor.read(cx).focus_handle(cx);
         window.focus(&handle);
+    }
+
+    // ------------------------------------------------------------------
+    // Trace settings and export
+    // ------------------------------------------------------------------
+
+    fn open_trace_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trace_settings_open = true;
+        window.focus(&self.trace_dialog_focus);
+        cx.notify();
+    }
+
+    fn close_trace_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trace_settings_open = false;
+        let handle = self.editor.read(cx).focus_handle(cx);
+        window.focus(&handle);
+        cx.notify();
+    }
+
+    fn reset_trace_settings(&mut self, cx: &mut Context<Self>) {
+        self.trace_settings = TraceSettings::default();
+        cx.notify();
+    }
+
+    fn on_separator_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.trace_settings.format != ExportFormat::Text {
+            return;
+        }
+
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                self.close_trace_settings(window, cx);
+                return;
+            }
+            "backspace" => {
+                self.trace_settings.separator.pop();
+            }
+            "delete" => {
+                self.trace_settings.separator.clear();
+            }
+            _ => {
+                if let Some(text) = &event.keystroke.key_char
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.platform
+                    && text.chars().all(|character| !character.is_control())
+                    && self.trace_settings.separator.chars().count() < 8
+                {
+                    self.trace_settings.separator.push_str(text);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn run_trace(&mut self, cx: &mut Context<Self>) {
+        if self.trace_settings.fields.is_empty() {
+            self.status = "Trace export needs at least one selected field".to_string();
+            cx.notify();
+            return;
+        }
+
+        let trace_lines = self.editor.read(cx).trace_lines().clone();
+        if trace_lines.is_empty() && !self.trace_settings.all_instructions {
+            self.status =
+                "Right-click source lines to mark trace points, or enable All instructions"
+                    .to_string();
+            cx.notify();
+            return;
+        }
+
+        let source = self.editor.read(cx).text().to_string();
+        let program = match assemble(&source) {
+            Ok(program) => program,
+            Err(errors) => {
+                self.status = format!(
+                    "Trace assembly failed: {} error{}",
+                    errors.len(),
+                    if errors.len() == 1 { "" } else { "s" }
+                );
+                self.problems = errors;
+                cx.notify();
+                return;
+            }
+        };
+        self.problems.clear();
+
+        let settings = self.trace_settings.clone();
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let (directory, suggested) =
+            trace_save_seed(self.last_trace_path.as_deref(), settings.format, &cwd);
+        let receiver = cx.prompt_for_new_path(&directory, Some(&suggested));
+
+        self.status = "Choose a file for the trace export...".to_string();
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| match receiver.await {
+            Ok(Ok(Some(path))) => {
+                let _ = weak.update(cx, |studio, cx| {
+                    studio.export_trace(program, source, trace_lines, settings, path, cx);
+                });
+            }
+            Ok(Ok(None)) => {
+                let _ = weak.update(cx, |studio, cx| {
+                    studio.status = "Trace export canceled".to_string();
+                    cx.notify();
+                });
+            }
+            Ok(Err(error)) => {
+                let _ = weak.update(cx, |studio, cx| {
+                    studio.status = format!("Could not open the save dialog: {error}");
+                    cx.notify();
+                });
+            }
+            Err(error) => {
+                let _ = weak.update(cx, |studio, cx| {
+                    studio.status = format!("Save dialog closed unexpectedly: {error}");
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn export_trace(
+        &mut self,
+        program: Program,
+        source: String,
+        trace_lines: BTreeSet<usize>,
+        settings: TraceSettings,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let result = trace::collect_trace(
+            &program,
+            &source,
+            &trace_lines,
+            settings.all_instructions,
+            settings.timing,
+            trace::MAX_TRACE_INSTRUCTIONS,
+            trace::MAX_TRACE_RECORDS,
+        );
+
+        let contents = match export::write_trace(&settings, &result.records) {
+            Ok(contents) => contents,
+            Err(error) => {
+                self.status = format!("Trace export failed: {error}");
+                cx.notify();
+                return;
+            }
+        };
+
+        if let Err(error) = std::fs::write(&path, contents) {
+            self.status = format!("Could not write {}: {error}", path.display());
+            cx.notify();
+            return;
+        }
+
+        self.last_trace_path = Some(path.clone());
+        self.status = format!(
+            "Exported {} records from {} instructions (stopped at {}) to {}",
+            result.records.len(),
+            result.instructions,
+            result.stop.label(),
+            path.display()
+        );
+        cx.notify();
     }
 
     // ------------------------------------------------------------------
@@ -271,6 +468,442 @@ impl Studio {
                 .w_full()
                 .child(line.h(px(1.0)).w_full())
         }
+    }
+
+    fn trace_settings_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement + 'static {
+        let trace_count = self.editor.read(cx).trace_lines().len();
+        let needs_trace_points = trace_count == 0 && !self.trace_settings.all_instructions;
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x000000d8))
+            .track_focus(&self.trace_dialog_focus)
+            .on_key_down(cx.listener(
+                |studio, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        studio.close_trace_settings(window, cx);
+                    }
+                },
+            ))
+            .child(
+                div()
+                    .w(px(700.0))
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(theme::PANEL))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .child(widgets::panel_header("TRACE SETTINGS").child(
+                        widgets::tiny_button(
+                            "trace-close",
+                            "CLOSE",
+                            cx.listener(|studio, _: &ClickEvent, window, cx| {
+                                studio.close_trace_settings(window, cx);
+                            }),
+                        ),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .p_2()
+                            .gap_2()
+                            .child(trace_section_label("FORMAT"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_2()
+                                    .child(self.trace_format_choice(ExportFormat::Json, cx))
+                                    .child(self.trace_format_choice(ExportFormat::Csv, cx))
+                                    .child(self.trace_format_choice(ExportFormat::Text, cx)),
+                            )
+                            .child(trace_section_label("STATE TIMING"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_2()
+                                    .child(self.trace_timing_choice(TraceTiming::Before, cx))
+                                    .child(self.trace_timing_choice(TraceTiming::After, cx)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme::UI_FONT_SIZE))
+                                    .font_family(theme::MONO_FONT)
+                                    .text_color(rgb(theme::MUTED))
+                                    .child("BEFORE: PC, registers, flags, SP and cycles entering the instruction. AFTER: that state after it; BYTES/SOURCE still identify the executed instruction."),
+                            )
+                            .child(trace_section_label("COLUMNS  (UP/DN CHANGES EXPORT ORDER)"))
+                            .child(self.trace_field_list(cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(180.0))
+                                            .child(trace_section_label("SEPARATOR (TEXT)")),
+                                    )
+                                    .child(self.trace_separator_input(cx))
+                                    .child(widgets::tiny_button(
+                                        "trace-sep-tab",
+                                        "TAB",
+                                        cx.listener(|studio, _: &ClickEvent, _window, cx| {
+                                            studio.trace_settings.separator = "\t".to_string();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(widgets::tiny_button(
+                                        "trace-sep-comma",
+                                        "COMMA",
+                                        cx.listener(|studio, _: &ClickEvent, _window, cx| {
+                                            studio.trace_settings.separator = ",".to_string();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(widgets::tiny_button(
+                                        "trace-sep-pipe",
+                                        "PIPE",
+                                        cx.listener(|studio, _: &ClickEvent, _window, cx| {
+                                            studio.trace_settings.separator = "|".to_string();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            .child(self.trace_toggle_row(
+                                "trace-all-instructions",
+                                "All executed instructions",
+                                self.trace_settings.all_instructions,
+                                cx.listener(|studio, _: &ClickEvent, _window, cx| {
+                                    studio.trace_settings.all_instructions =
+                                        !studio.trace_settings.all_instructions;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(theme::UI_FONT_SIZE))
+                                    .font_family(theme::MONO_FONT)
+                                    .text_color(rgb(if needs_trace_points {
+                                        theme::YELLOW
+                                    } else {
+                                        theme::MUTED
+                                    }))
+                                    .child(format!(
+                                        "{trace_count} trace lines selected. Runs from entry on a cloned machine; stops at BRK, 1,000,000 instructions, or 100,000 records."
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(widgets::button(
+                                        "trace-reset-defaults",
+                                        "RESET DEFAULTS",
+                                        false,
+                                        cx.listener(|studio, _: &ClickEvent, _window, cx| {
+                                            studio.reset_trace_settings(cx);
+                                        }),
+                                    ))
+                                    .child(widgets::button(
+                                        "trace-close-footer",
+                                        "CLOSE",
+                                        true,
+                                        cx.listener(|studio, _: &ClickEvent, window, cx| {
+                                            studio.close_trace_settings(window, cx);
+                                        }),
+                                    )),
+                            ),
+                    ),
+            )
+    }
+
+    fn trace_format_choice(
+        &self,
+        format: ExportFormat,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + 'static {
+        let selected = self.trace_settings.format == format;
+        div()
+            .id(trace_format_id(format))
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(27.0))
+            .px_3()
+            .border_1()
+            .border_color(rgb(if selected {
+                theme::ACCENT
+            } else {
+                theme::BORDER
+            }))
+            .bg(rgb(if selected {
+                theme::ACCENT_DIM
+            } else {
+                theme::BG
+            }))
+            .text_size(px(theme::UI_FONT_SIZE))
+            .font_family(theme::MONO_FONT)
+            .text_color(rgb(if selected { theme::ACCENT } else { theme::TEXT }))
+            .cursor_pointer()
+            .on_click(cx.listener(move |studio, _: &ClickEvent, _window, cx| {
+                studio.trace_settings.format = format;
+                cx.notify();
+            }))
+            .child(format.label())
+    }
+
+    fn trace_timing_choice(
+        &self,
+        timing: TraceTiming,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + 'static {
+        let selected = self.trace_settings.timing == timing;
+        div()
+            .id(trace_timing_id(timing))
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(27.0))
+            .px_3()
+            .border_1()
+            .border_color(rgb(if selected {
+                theme::ACCENT
+            } else {
+                theme::BORDER
+            }))
+            .bg(rgb(if selected {
+                theme::ACCENT_DIM
+            } else {
+                theme::BG
+            }))
+            .text_size(px(theme::UI_FONT_SIZE))
+            .font_family(theme::MONO_FONT)
+            .text_color(rgb(if selected { theme::ACCENT } else { theme::TEXT }))
+            .cursor_pointer()
+            .on_click(cx.listener(move |studio, _: &ClickEvent, _window, cx| {
+                studio.trace_settings.timing = timing;
+                cx.notify();
+            }))
+            .child(timing.label())
+    }
+
+    fn trace_field_list(&self, cx: &mut Context<Self>) -> impl IntoElement + 'static {
+        let mut fields = self.trace_settings.fields.clone();
+        for field in TraceField::ALL {
+            if !fields.contains(&field) {
+                fields.push(field);
+            }
+        }
+
+        let mut list = div().flex().flex_col().gap_1();
+        for field in fields {
+            list = list.child(self.trace_field_row(field, cx));
+        }
+        list
+    }
+
+    fn trace_field_row(
+        &self,
+        field: TraceField,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + 'static {
+        let selected = self.trace_settings.fields.contains(&field);
+        let index = self
+            .trace_settings
+            .fields
+            .iter()
+            .position(|candidate| *candidate == field);
+
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(21.0))
+            .child(
+                div()
+                    .id(field_id(field))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |studio, _: &ClickEvent, _window, cx| {
+                        if let Some(index) = studio
+                            .trace_settings
+                            .fields
+                            .iter()
+                            .position(|candidate| *candidate == field)
+                        {
+                            studio.trace_settings.fields.remove(index);
+                        } else {
+                            studio.trace_settings.fields.push(field);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .border_1()
+                            .border_color(rgb(if selected {
+                                theme::ACCENT
+                            } else {
+                                theme::MUTED_DIM
+                            }))
+                            .bg(rgb(if selected { theme::ACCENT } else { theme::BG })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::UI_FONT_SIZE))
+                            .font_family(theme::MONO_FONT)
+                            .text_color(rgb(theme::TEXT))
+                            .child(field.label()),
+                    ),
+            )
+            .child(div().flex_1())
+            .children(
+                index
+                    .map(|index| {
+                        let is_first = index == 0;
+                        let is_last = index + 1 >= self.trace_settings.fields.len();
+                        [
+                            widgets::tiny_button(
+                                field_up_id(field),
+                                "UP",
+                                cx.listener(move |studio, _: &ClickEvent, _window, cx| {
+                                    if !is_first {
+                                        studio.move_trace_field(field, -1, cx);
+                                    }
+                                }),
+                            )
+                            .into_any_element(),
+                            widgets::tiny_button(
+                                field_down_id(field),
+                                "DN",
+                                cx.listener(move |studio, _: &ClickEvent, _window, cx| {
+                                    if !is_last {
+                                        studio.move_trace_field(field, 1, cx);
+                                    }
+                                }),
+                            )
+                            .into_any_element(),
+                        ]
+                    })
+                    .into_iter()
+                    .flatten(),
+            )
+    }
+
+    fn move_trace_field(&mut self, field: TraceField, delta: isize, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .trace_settings
+            .fields
+            .iter()
+            .position(|candidate| *candidate == field)
+        else {
+            return;
+        };
+        let last = self.trace_settings.fields.len().saturating_sub(1);
+        let target = (index as isize + delta).clamp(0, last as isize) as usize;
+        if target != index {
+            self.trace_settings.fields.swap(index, target);
+            cx.notify();
+        }
+    }
+
+    fn trace_toggle_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        selected: bool,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    ) -> impl IntoElement + 'static {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(21.0))
+            .cursor_pointer()
+            .on_click(on_click)
+            .child(
+                div()
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .border_1()
+                    .border_color(rgb(if selected {
+                        theme::ACCENT
+                    } else {
+                        theme::MUTED_DIM
+                    }))
+                    .bg(rgb(if selected { theme::ACCENT } else { theme::BG })),
+            )
+            .child(
+                div()
+                    .text_size(px(theme::UI_FONT_SIZE))
+                    .font_family(theme::MONO_FONT)
+                    .text_color(rgb(theme::TEXT))
+                    .child(label),
+            )
+    }
+
+    fn trace_separator_input(&self, cx: &mut Context<Self>) -> impl IntoElement + 'static {
+        let enabled = self.trace_settings.format == ExportFormat::Text;
+        div()
+            .id("trace-separator-input")
+            .flex()
+            .items_center()
+            .w(px(150.0))
+            .h(px(27.0))
+            .px_2()
+            .border_1()
+            .border_color(rgb(if enabled {
+                theme::BORDER
+            } else {
+                theme::MUTED_DIM
+            }))
+            .bg(rgb(theme::BG))
+            .cursor(if enabled {
+                CursorStyle::IBeam
+            } else {
+                CursorStyle::Arrow
+            })
+            .track_focus(&self.trace_separator_focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|studio, _: &MouseDownEvent, window, _cx| {
+                    if studio.trace_settings.format == ExportFormat::Text {
+                        window.focus(&studio.trace_separator_focus);
+                    }
+                }),
+            )
+            .on_key_down(cx.listener(Self::on_separator_key))
+            .child(
+                div()
+                    .text_size(px(theme::UI_FONT_SIZE))
+                    .font_family(theme::MONO_FONT)
+                    .text_color(rgb(if enabled {
+                        theme::TEXT
+                    } else {
+                        theme::MUTED_DIM
+                    }))
+                    .child(format!(
+                        "{}|",
+                        separator_display(&self.trace_settings.separator)
+                    )),
+            )
     }
 
     // ------------------------------------------------------------------
@@ -628,18 +1261,30 @@ impl Studio {
     }
 
     fn on_assemble(&mut self, _: &Assemble, _: &mut Window, cx: &mut Context<Self>) {
+        if self.trace_settings_open {
+            return;
+        }
         self.assemble_now(cx);
     }
 
     fn on_run_pause(&mut self, _: &RunPause, _: &mut Window, cx: &mut Context<Self>) {
+        if self.trace_settings_open {
+            return;
+        }
         self.toggle_run(cx);
     }
 
     fn on_step(&mut self, _: &Step, _: &mut Window, cx: &mut Context<Self>) {
+        if self.trace_settings_open {
+            return;
+        }
         self.step_once(cx);
     }
 
     fn on_reset(&mut self, _: &Reset, _: &mut Window, cx: &mut Context<Self>) {
+        if self.trace_settings_open {
+            return;
+        }
         if self.dirty || self.program.is_none() {
             self.assemble_now(cx);
         } else {
@@ -706,6 +1351,22 @@ impl Studio {
                     }
                 }),
             ))
+            .child(widgets::button(
+                "trace-settings",
+                "TRACE SETTINGS",
+                false,
+                cx.listener(|studio, _: &ClickEvent, window, cx| {
+                    studio.open_trace_settings(window, cx);
+                }),
+            ))
+            .child(widgets::button(
+                "run-trace",
+                "RUN TRACE",
+                false,
+                cx.listener(|studio, _: &ClickEvent, _window, cx| {
+                    studio.run_trace(cx);
+                }),
+            ))
             .child(div().flex_1())
             .child(
                 div()
@@ -731,6 +1392,7 @@ impl Studio {
     fn editor_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + 'static {
         let line_count = self.editor.read(cx).text.lines().count().max(1);
         let breakpoint_count = self.editor.read(cx).breakpoints().len();
+        let trace_count = self.editor.read(cx).trace_lines().len();
         widgets::panel()
             .min_w(px(0.0))
             .child(
@@ -755,6 +1417,17 @@ impl Studio {
                                     theme::MUTED
                                 }))
                                 .child(format!("{breakpoint_count} BP")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::UI_FONT_SIZE))
+                                .font_family(theme::MONO_FONT)
+                                .text_color(rgb(if trace_count > 0 {
+                                    theme::YELLOW
+                                } else {
+                                    theme::MUTED
+                                }))
+                                .child(format!("{trace_count} TRACE")),
                         )
                         .child(
                             div()
@@ -1380,6 +2053,7 @@ impl Render for Studio {
             .flex()
             .flex_col()
             .size_full()
+            .relative()
             .gap_2()
             .p(px(layout::ROOT_PADDING))
             .bg(rgb(theme::BG))
@@ -1416,44 +2090,51 @@ impl Render for Studio {
             .child(self.splitter_handle("split-listing", Splitter::Listing, cx))
             .child(self.listing_panel(metrics.listing_height, cx));
 
-        root.child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_1()
-                .min_h(px(0.0))
-                .child(left)
-                .child(self.splitter_handle("split-sidebar", Splitter::Sidebar, cx))
-                .child(
-                    div()
-                        .w(px(metrics.sidebar_width))
-                        .flex_none()
-                        .flex()
-                        .flex_col()
-                        .min_h(px(0.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .h(px(metrics.top_height))
-                                .flex_none()
-                                .child(self.registers_panel())
-                                .child(self.splitter_handle(
-                                    "split-cpu-stack",
-                                    Splitter::CpuStack,
-                                    cx,
-                                ))
-                                .child(self.stack_panel(metrics.stack_width, cx)),
-                        )
-                        .child(self.splitter_handle("split-top", Splitter::TopRow, cx))
-                        .child(self.display_panel(metrics.display_height))
-                        .child(self.splitter_handle("split-display", Splitter::Display, cx))
-                        .child(self.memory_panel(metrics.memory_height, cx))
-                        .child(self.splitter_handle("split-memory", Splitter::Memory, cx))
-                        .child(self.console_panel(cx)),
-                ),
-        )
-        .child(self.status_bar())
+        let root = root
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(left)
+                    .child(self.splitter_handle("split-sidebar", Splitter::Sidebar, cx))
+                    .child(
+                        div()
+                            .w(px(metrics.sidebar_width))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .min_h(px(0.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .h(px(metrics.top_height))
+                                    .flex_none()
+                                    .child(self.registers_panel())
+                                    .child(self.splitter_handle(
+                                        "split-cpu-stack",
+                                        Splitter::CpuStack,
+                                        cx,
+                                    ))
+                                    .child(self.stack_panel(metrics.stack_width, cx)),
+                            )
+                            .child(self.splitter_handle("split-top", Splitter::TopRow, cx))
+                            .child(self.display_panel(metrics.display_height))
+                            .child(self.splitter_handle("split-display", Splitter::Display, cx))
+                            .child(self.memory_panel(metrics.memory_height, cx))
+                            .child(self.splitter_handle("split-memory", Splitter::Memory, cx))
+                            .child(self.console_panel(cx)),
+                    ),
+            )
+            .child(self.status_bar());
+
+        if self.trace_settings_open {
+            root.child(self.trace_settings_overlay(cx))
+        } else {
+            root
+        }
     }
 }
 
@@ -1597,6 +2278,125 @@ fn breakpoint_addresses(program: &Program, breakpoints: &BTreeSet<usize>) -> BTr
         .collect()
 }
 
+fn trace_save_seed(
+    last: Option<&Path>,
+    format: ExportFormat,
+    fallback_dir: &Path,
+) -> (PathBuf, String) {
+    let Some(last) = last else {
+        return (
+            fallback_dir.to_path_buf(),
+            format!("trace.{}", format.extension()),
+        );
+    };
+
+    let mut suggested = last.to_path_buf();
+    suggested.set_extension(format.extension());
+
+    let directory = suggested
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| fallback_dir.to_path_buf());
+    let name = suggested
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("trace.{}", format.extension()));
+
+    (directory, name)
+}
+
+fn trace_section_label(text: &'static str) -> impl IntoElement {
+    div()
+        .text_size(px(theme::UI_FONT_SIZE))
+        .font_family(theme::MONO_FONT)
+        .text_color(rgb(theme::MUTED))
+        .child(text)
+}
+
+fn trace_format_id(format: ExportFormat) -> &'static str {
+    match format {
+        ExportFormat::Json => "trace-format-json",
+        ExportFormat::Csv => "trace-format-csv",
+        ExportFormat::Text => "trace-format-text",
+    }
+}
+
+fn field_id(field: TraceField) -> &'static str {
+    match field {
+        TraceField::Line => "trace-field-line",
+        TraceField::Address => "trace-field-address",
+        TraceField::Bytes => "trace-field-bytes",
+        TraceField::Source => "trace-field-source",
+        TraceField::A => "trace-field-a",
+        TraceField::X => "trace-field-x",
+        TraceField::Y => "trace-field-y",
+        TraceField::Sp => "trace-field-sp",
+        TraceField::P => "trace-field-p",
+        TraceField::Flags => "trace-field-flags",
+        TraceField::Cycles => "trace-field-cycles",
+        TraceField::InstructionCycles => "trace-field-instruction-cycles",
+    }
+}
+
+fn separator_display(separator: &str) -> String {
+    if separator.is_empty() {
+        return "\\t".to_string();
+    }
+    separator
+        .chars()
+        .map(|character| match character {
+            '\t' => "\\t".to_string(),
+            '\n' => "\\n".to_string(),
+            '\r' => "\\r".to_string(),
+            '\\' => "\\\\".to_string(),
+            other => other.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn trace_timing_id(timing: TraceTiming) -> &'static str {
+    match timing {
+        TraceTiming::Before => "trace-timing-before",
+        TraceTiming::After => "trace-timing-after",
+    }
+}
+
+fn field_up_id(field: TraceField) -> &'static str {
+    match field {
+        TraceField::Line => "trace-field-line-up",
+        TraceField::Address => "trace-field-address-up",
+        TraceField::Bytes => "trace-field-bytes-up",
+        TraceField::Source => "trace-field-source-up",
+        TraceField::A => "trace-field-a-up",
+        TraceField::X => "trace-field-x-up",
+        TraceField::Y => "trace-field-y-up",
+        TraceField::Sp => "trace-field-sp-up",
+        TraceField::P => "trace-field-p-up",
+        TraceField::Flags => "trace-field-flags-up",
+        TraceField::Cycles => "trace-field-cycles-up",
+        TraceField::InstructionCycles => "trace-field-instruction-cycles-up",
+    }
+}
+
+fn field_down_id(field: TraceField) -> &'static str {
+    match field {
+        TraceField::Line => "trace-field-line-down",
+        TraceField::Address => "trace-field-address-down",
+        TraceField::Bytes => "trace-field-bytes-down",
+        TraceField::Source => "trace-field-source-down",
+        TraceField::A => "trace-field-a-down",
+        TraceField::X => "trace-field-x-down",
+        TraceField::Y => "trace-field-y-down",
+        TraceField::Sp => "trace-field-sp-down",
+        TraceField::P => "trace-field-p-down",
+        TraceField::Flags => "trace-field-flags-down",
+        TraceField::Cycles => "trace-field-cycles-down",
+        TraceField::InstructionCycles => "trace-field-instruction-cycles-down",
+    }
+}
+
 #[cfg(test)]
 mod breakpoint_tests {
     use super::*;
@@ -1621,5 +2421,50 @@ mod breakpoint_tests {
             breakpoint_addresses(&program, &BTreeSet::from([4])),
             BTreeSet::from([0x0600])
         );
+    }
+}
+
+#[cfg(test)]
+mod trace_path_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn defaults_to_the_working_directory() {
+        let (directory, name) = trace_save_seed(None, ExportFormat::Csv, Path::new("/work"));
+        assert_eq!(directory, PathBuf::from("/work"));
+        assert_eq!(name, "trace.csv");
+    }
+
+    #[test]
+    fn reuses_the_remembered_path() {
+        let (directory, name) = trace_save_seed(
+            Some(Path::new("/tmp/out/run.csv")),
+            ExportFormat::Csv,
+            Path::new("/work"),
+        );
+        assert_eq!(directory, PathBuf::from("/tmp/out"));
+        assert_eq!(name, "run.csv");
+    }
+
+    #[test]
+    fn extension_follows_the_selected_format() {
+        let (_, name) = trace_save_seed(
+            Some(Path::new("/tmp/out/run.csv")),
+            ExportFormat::Json,
+            Path::new("/work"),
+        );
+        assert_eq!(name, "run.json");
+    }
+
+    #[test]
+    fn relative_paths_fall_back_to_the_working_directory() {
+        let (directory, name) = trace_save_seed(
+            Some(Path::new("run.txt")),
+            ExportFormat::Csv,
+            Path::new("/work"),
+        );
+        assert_eq!(directory, PathBuf::from("/work"));
+        assert_eq!(name, "run.csv");
     }
 }
